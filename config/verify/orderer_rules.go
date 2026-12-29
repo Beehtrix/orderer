@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package verify
 
 import (
+	"bytes"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -272,6 +273,7 @@ func (or *DefaultOrdererRules) ValidateNewConfig(envelope *common.Envelope, bccs
 //     neither expired nor not yet valid. When the update removes a root or intermediate CA certificate from
 //     an MSP, all of its known certificates must chain to the CA certificates that remain. The unchanged
 //     ones are verified at their NotBefore, as the MSP verifies the chain of an identity.
+//  10. A warning is logged if a new or changed node's server TLS certificate does not cover its host.
 //
 // TODO: Validate ordering service remains live after the change (no quorum loss / no liveness loss).
 func (DefaultOrdererRules) ValidateTransition(current channelconfig.Resources, next *common.Envelope, bccsp bccsp.BCCSP) error {
@@ -399,6 +401,14 @@ func (DefaultOrdererRules) ValidateTransition(current channelconfig.Resources, n
 	nextConfig := nextBundle.ConfigtxValidator().ConfigProto()
 	if err := validateKnownCerts(nextConfig, current.ConfigtxValidator().ConfigProto()); err != nil {
 		return err
+	}
+
+	// 10.
+	for _, party := range changes.Added {
+		warnPartyTLSHosts(nil, party)
+	}
+	for _, party := range changes.Modified {
+		warnPartyTLSHosts(currMap[party.PartyID], party)
 	}
 
 	return nil
@@ -743,6 +753,41 @@ func validatePartyModification(curr, next *ordererpb.PartyConfig) (bool, error) 
 	}
 
 	return true, nil
+}
+
+func warnPartyTLSHosts(curr, next *ordererpb.PartyConfig) {
+	warnNode := func(node arma_types.NodeIdentity, oldCfg, newCfg *ordererpb.NodeConfig) {
+		host := newCfg.GetHost()
+		if oldCfg.GetHost() == host && bytes.Equal(oldCfg.GetServerTlsCert(), newCfg.GetServerTlsCert()) {
+			return
+		}
+
+		cert, err := parseCertificateFromBytes(newCfg.GetServerTlsCert())
+		if err != nil {
+			return
+		}
+		if err = cert.VerifyHostname(host); err != nil {
+			logger.Warnf("%s: TLS certificate does not cover host %s: %v", node, host, err)
+		}
+	}
+
+	partyID := arma_types.PartyID(next.PartyID)
+	warnNode(arma_types.NewRouterIdentity(partyID),
+		curr.GetRouterConfig().GetNodeConfig(), next.GetRouterConfig().GetNodeConfig())
+	warnNode(arma_types.NewAssemblerIdentity(partyID),
+		curr.GetAssemblerConfig().GetNodeConfig(), next.GetAssemblerConfig().GetNodeConfig())
+	warnNode(arma_types.NewConsenterIdentity(partyID),
+		curr.GetConsenterConfig().GetNodeConfig(), next.GetConsenterConfig().GetNodeConfig())
+
+	currBatchers := make(map[uint32]*ordererpb.NodeConfig, len(curr.GetBatchersConfig()))
+	for _, b := range curr.GetBatchersConfig() {
+		currBatchers[b.GetShardId()] = b.GetNodeConfig()
+	}
+	for _, b := range next.BatchersConfig {
+		shardID := b.GetShardId()
+		warnNode(arma_types.NewBatcherIdentity(partyID, arma_types.ShardID(shardID)),
+			currBatchers[shardID], b.GetNodeConfig())
+	}
 }
 
 func validateBlockValidationPolicy(policy *common.ConfigPolicy, consenters []*common.Consenter) error {
